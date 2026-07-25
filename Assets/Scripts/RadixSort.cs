@@ -55,36 +55,66 @@ public class RadixSort : MonoBehaviour
             Debug.Log(i);
     }
 
-    void ComputeRadixSort(int[] arr)
+void ComputeRadixSort(int[] arr)
+{
+    ComputeBuffer currentInput = inputBuffer;
+    ComputeBuffer currentOutput = outputBuffer;
+    
+    computeShader.SetInt(lenID, nums.Count);
+    
+    int maxVal = nums.Max();
+    int exp = 1;
+
+    int lastIndex = groupCount - 1;
+    int[] tempRead = new int[1];
+
+    while (exp > 0 && (maxVal / exp) > 0)
     {
-        ComputeBuffer currentInput = inputBuffer;
-        ComputeBuffer currentOutput = outputBuffer;
-        computeShader.SetInt(lenID, nums.Count);
-        int maxVal = nums.Max();
-        int exp = 1;
+        computeShader.SetInt(exponentID, exp);
 
-        while (maxVal / exp > 0)
-        {
-            computeShader.SetInt(exponentID,exp);
+        // Count Kernel
+        computeShader.SetBuffer(CountKernel, InputArrID, currentInput);
+        computeShader.SetBuffer(CountKernel, CountPerGroupID, countPerGroupBuffer);
+        computeShader.Dispatch(CountKernel, groupCount, 1, 1);
 
-            //Count Kernel
-            computeShader.SetBuffer(CountKernel,InputArrID,currentInput);
-            computeShader.SetBuffer(CountKernel,CountPerGroupID,countPerGroupBuffer);
-            computeShader.Dispatch(CountKernel,groupCount,1,1);
+        // Prefix Kernel
+        int prefixGroups = Mathf.CeilToInt((float)groupCount / 128f);
 
-            //Preix Kernel
-            computeShader.SetBuffer(PrefixKernel,CountPerGroupID,countPerGroupBuffer);
-            //prefix kenrel works on 2 * groups so we need to recalculate.
-            int prefixGroups = Mathf.CeilToInt((float)groupCount / 128f);
-            computeShader.Dispatch(PrefixKernel,prefixGroups,1,1);
+        // raw count before prefix sum
+        countPerGroupBuffer.GetData(tempRead, 0, lastIndex, 1);
+        int lastBlockRawCount = tempRead[0];
 
-            //Find zeros
+        computeShader.SetBuffer(PrefixKernel, CountPerGroupID, countPerGroupBuffer);
+        computeShader.Dispatch(PrefixKernel, prefixGroups, 1, 1);
 
+        // Read prefix offset after dispatch
+        countPerGroupBuffer.GetData(tempRead, 0, lastIndex, 1);
+        int lastBlockPrefixOffset = tempRead[0];
 
+        int totalZeros = lastBlockPrefixOffset + lastBlockRawCount;
+        computeShader.SetInt(totalZerosID, totalZeros);
 
-        }
+        // Scatter Kernel
+        computeShader.SetBuffer(ScatterKernel, InputArrID, currentInput);
+        computeShader.SetBuffer(ScatterKernel, OutputArrID, currentOutput);
+        computeShader.SetBuffer(ScatterKernel, CountPerGroupID, countPerGroupBuffer);
+        computeShader.Dispatch(ScatterKernel, groupCount, 1, 1);
+
+        // Swap buffers for next pass
+        (currentOutput, currentInput) = (currentInput, currentOutput);
+
+        
+        exp <<= 1;
     }
 
+
+    currentInput.GetData(arr);
+
+    // release buffers
+    inputBuffer.Release();
+    outputBuffer.Release();
+    countPerGroupBuffer.Release();
+}
     // Update is called once per frame
     void Update()
     {
