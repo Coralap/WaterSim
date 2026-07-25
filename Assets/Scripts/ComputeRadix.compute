@@ -1,5 +1,7 @@
 // Each #kernel tells which function to compile; you can have many kernels
 #pragma kernel Count
+#pragma kernel PrefixSum
+#pragma kernel Scatter
 
 
 RWStructuredBuffer<int> InputArr;

@@ -6,17 +6,83 @@ using UnityEngine;
 public class RadixSort : MonoBehaviour
 {
     public ComputeShader computeShader;
-    public ComputeBuffer arrayBuffer;
+    ComputeBuffer inputBuffer;
+    ComputeBuffer outputBuffer;
+
+    ComputeBuffer countPerGroupBuffer;
+
+    int groupCount;
+
+    int CountKernel;
+    int PrefixKernel;
+    int ScatterKernel;
+
+
+    int exponentID;
+    int lenID;
+    int totalZerosID;
+    int InputArrID;
+    int OutputArrID;
+    int CountPerGroupID;
     public List<int> nums;
     // Start is called once before the first execution of Update after the MonoBehaviour is created
     void Start()
     {
-        arrayBuffer = new ComputeBuffer(nums.Count,sizeof(int));
-        int[] arr= nums.ToArray();
-        arrayBuffer.SetData(arr);
-        Radix(ref arr);
+        if (nums == null || nums.Count == 0) return;
+
+        inputBuffer = new ComputeBuffer(nums.Count, sizeof(int));
+        outputBuffer = new ComputeBuffer(nums.Count, sizeof(int));
+        groupCount = Mathf.CeilToInt((float)nums.Count / 64);
+        countPerGroupBuffer = new ComputeBuffer(groupCount, sizeof(int));
+
+        int[] arr = nums.ToArray();
+        inputBuffer.SetData(arr);
+
+        CountKernel = computeShader.FindKernel("Count");
+        PrefixKernel = computeShader.FindKernel("PrefixSum");
+        ScatterKernel = computeShader.FindKernel("Scatter");
+
+        exponentID = Shader.PropertyToID("_exponent");
+        lenID = Shader.PropertyToID("_len");
+        totalZerosID = Shader.PropertyToID("_totalZeros");
+        InputArrID = Shader.PropertyToID("InputArr");
+        OutputArrID = Shader.PropertyToID("OutputArr");
+        CountPerGroupID = Shader.PropertyToID("CountPerGroup");
+
+        ComputeRadixSort(arr);
+
         foreach(int i in arr)
             Debug.Log(i);
+    }
+
+    void ComputeRadixSort(int[] arr)
+    {
+        ComputeBuffer currentInput = inputBuffer;
+        ComputeBuffer currentOutput = outputBuffer;
+        computeShader.SetInt(lenID, nums.Count);
+        int maxVal = nums.Max();
+        int exp = 1;
+
+        while (maxVal / exp > 0)
+        {
+            computeShader.SetInt(exponentID,exp);
+
+            //Count Kernel
+            computeShader.SetBuffer(CountKernel,InputArrID,currentInput);
+            computeShader.SetBuffer(CountKernel,CountPerGroupID,countPerGroupBuffer);
+            computeShader.Dispatch(CountKernel,groupCount,1,1);
+
+            //Preix Kernel
+            computeShader.SetBuffer(PrefixKernel,CountPerGroupID,countPerGroupBuffer);
+            //prefix kenrel works on 2 * groups so we need to recalculate.
+            int prefixGroups = Mathf.CeilToInt((float)groupCount / 128f);
+            computeShader.Dispatch(PrefixKernel,prefixGroups,1,1);
+
+            //Find zeros
+
+
+
+        }
     }
 
     // Update is called once per frame
