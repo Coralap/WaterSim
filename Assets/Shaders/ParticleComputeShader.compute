@@ -12,7 +12,9 @@
 #pragma kernel PrefixSum
 #pragma kernel Scatter
 
-
+#pragma kernel CopyBuffer
+#pragma kernel FindCellStarts
+#pragma kernel ClearCellStarts
 
 #define PI  3.141592653589 
 #define blue float4(0,0,1,1)
@@ -52,6 +54,13 @@ float _maxSpeed;
 
 uint _gridWidth;
 uint _gridHeight;
+uint _totalCells;
+
+//copy buffer code
+RWStructuredBuffer<uint2> CopySource;
+RWStructuredBuffer<uint2> CopyDestination;
+
+
 
 RWStructuredBuffer<Particle> particles;
 RWStructuredBuffer<float3> positions;
@@ -471,4 +480,48 @@ void Scatter (uint3 id : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThre
             ? localOffset + CountPerGroup[groupId.x] 
             : _totalZeros + localOffset + (groupId.x * 64) - CountPerGroup[groupId.x];
     OutputArr[newIndex] = localArr[groupThreadID.x];
+}
+
+
+[numthreads(64, 1, 1)]
+void ClearCellStarts(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _totalCells)
+    {
+        cellStarts[id.x] = -1;
+    }
+}
+
+
+
+
+[numthreads(64, 1, 1)]
+void FindCellStarts(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _particleCount) return;
+
+    uint currentKey = flatCell[id.x].x;
+
+    if (id.x == 0)
+    {
+        cellStarts[currentKey] = 0;
+    }
+    else
+    {
+        uint prevKey = flatCell[id.x - 1].x;
+        if (currentKey != prevKey)
+        {
+            cellStarts[currentKey] = id.x;
+        }
+    }
+}
+
+
+[numthreads(64, 1, 1)]
+void CopyBuffer(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _particleCount)
+    {
+        CopyDestination[id.x] = CopySource[id.x];
+    }
 }

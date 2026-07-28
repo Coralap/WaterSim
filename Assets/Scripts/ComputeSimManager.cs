@@ -87,6 +87,8 @@ public class ComputeSimManager : MonoBehaviour
     int viscosityKernel;
 
 
+
+    int totalCells;
     //sorting variables
 
     ComputeBuffer inputBuffer;
@@ -100,7 +102,9 @@ public class ComputeSimManager : MonoBehaviour
     int PrefixKernel;
     int ScatterKernel;
 
-
+    int clearCellStartsKernel;
+    int findCellStartsKernel;
+    int copyKernel;
     int exponentID;
     int lenID;
     int totalZerosID;
@@ -141,7 +145,7 @@ public class ComputeSimManager : MonoBehaviour
 
         int Cellcolumns = Mathf.CeilToInt(areaWidth / smoothingRadius);
         int Cellrows = Mathf.CeilToInt(aeraHeight / smoothingRadius);
-        int totalCells = Cellcolumns * Cellrows;
+        totalCells = Cellcolumns * Cellrows;
         cellStartsBuffer = new ComputeBuffer(totalCells,sizeof(int));
 
         cellStartsArray = new int[totalCells];
@@ -232,6 +236,9 @@ halfHeight = aeraHeight / 2;
 
         densityKernel = particleComputeShader.FindKernel("CalculateDensity");
 
+        clearCellStartsKernel = particleComputeShader.FindKernel("ClearCellStarts");
+        findCellStartsKernel = particleComputeShader.FindKernel("FindCellStarts");
+        copyKernel = particleComputeShader.FindKernel("CopyBuffer");
 
         gravityKernel = particleComputeShader.FindKernel("ApplyGravity");
         
@@ -274,6 +281,12 @@ halfHeight = aeraHeight / 2;
         particleComputeShader.SetBuffer(updateCellsKernel, "flatCell", flatCellBuffer);
         particleComputeShader.SetBuffer(updateCellsKernel, "IdToCell", IdToCellBuffer);
 
+
+        particleComputeShader.SetBuffer(clearCellStartsKernel, "cellStarts", cellStartsBuffer);
+
+        particleComputeShader.SetBuffer(findCellStartsKernel, "cellStarts", cellStartsBuffer);
+        particleComputeShader.SetBuffer(findCellStartsKernel, "flatCell", flatCellBuffer);
+
         }
 
     // Update is called once per frame
@@ -297,6 +310,8 @@ halfHeight = aeraHeight / 2;
         particleComputeShader.SetFloat("_particleRadius",particleRadius);
         particleComputeShader.SetFloat("_halfHeight",halfHeight);
         particleComputeShader.SetFloat("_halfWidth",halfWidth);
+        particleComputeShader.SetInt("_totalCells",totalCells);
+
 
         particleComputeShader.SetFloat("_maxSpeed",maxSpeed);
 
@@ -332,87 +347,74 @@ halfHeight = aeraHeight / 2;
         
 
     }
-void OrganzieCells()
-{
-    ComputeBuffer currentInput = flatCellBuffer;
-    ComputeBuffer currentOutput = outputBuffer;
-    
-    particleComputeShader.SetInt(lenID, particleCount);
-    
-    int Cellcolumns = Mathf.CeilToInt(areaWidth / smoothingRadius);
-    int Cellrows = Mathf.CeilToInt(aeraHeight / smoothingRadius);
-    int totalCells = Cellcolumns * Cellrows;
-    int maxVal = totalCells - 1;
-
-    int exp = 1;
-
-    int lastIndex = groupCount - 1;
-    int[] tempRead = new int[1];
-
-    while (exp > 0 && (maxVal / exp) > 0)
+    void OrganzieCells()
     {
-        particleComputeShader.SetInt(exponentID, exp);
-
-        // Count Kernel
-        particleComputeShader.SetBuffer(CountKernel, InputArrID, currentInput);
-        particleComputeShader.SetBuffer(CountKernel, CountPerGroupID, countPerGroupBuffer);
-        particleComputeShader.Dispatch(CountKernel, groupCount, 1, 1);
-
-        // Prefix Kernel
-        int prefixGroups = Mathf.Max(1, Mathf.CeilToInt((float)groupCount / 128f));
-
-        // raw count before prefix sum
-        countPerGroupBuffer.GetData(tempRead, 0, lastIndex, 1);
-        int lastBlockRawCount = tempRead[0];
-
-        particleComputeShader.SetBuffer(PrefixKernel, CountPerGroupID, countPerGroupBuffer);
-        particleComputeShader.Dispatch(PrefixKernel, prefixGroups, 1, 1);
-
-        // Read prefix offset after dispatch
-        countPerGroupBuffer.GetData(tempRead, 0, lastIndex, 1);
-        int lastBlockPrefixOffset = tempRead[0];
-
-        int totalZeros = lastBlockPrefixOffset + lastBlockRawCount;
-        particleComputeShader.SetInt(totalZerosID, totalZeros);
-
-        // Scatter Kernel
-        particleComputeShader.SetBuffer(ScatterKernel, InputArrID, currentInput);
-        particleComputeShader.SetBuffer(ScatterKernel, OutputArrID, currentOutput);
-        particleComputeShader.SetBuffer(ScatterKernel, CountPerGroupID, countPerGroupBuffer);
-        particleComputeShader.Dispatch(ScatterKernel, groupCount, 1, 1);
-
-        // Swap buffers for next pass
-        (currentOutput, currentInput) = (currentInput, currentOutput);
-
+        ComputeBuffer currentInput = flatCellBuffer;
+        ComputeBuffer currentOutput = outputBuffer;
         
-        exp <<= 1;
-    }
+        particleComputeShader.SetInt(lenID, particleCount);
+        int maxVal = totalCells - 1;
 
-    //update buffers
-    currentInput.GetData(flatCellArray);
+        int exp = 1;
 
-    if (currentInput != flatCellBuffer)
-    {
-        flatCellBuffer.SetData(flatCellArray);
-    }
+        int lastIndex = groupCount - 1;
+        int[] tempRead = new int[1];
 
-    for (int i = 0; i < cellStartsArray.Length; i++) cellStartsArray[i] = -1;
-
-    int lastSeen = -1;
-    for (int i = 0; i < particleCount; i++)
-    {
-        int key = flatCellArray[i].x;
-        if (key == lastSeen) continue;
-        lastSeen = key;
-        if (key >= 0 && key < cellStartsArray.Length)
+        while (exp > 0 && (maxVal / exp) > 0)
         {
-            cellStartsArray[key] = i;
+            particleComputeShader.SetInt(exponentID, exp);
+
+            // Count Kernel
+            particleComputeShader.SetBuffer(CountKernel, InputArrID, currentInput);
+            particleComputeShader.SetBuffer(CountKernel, CountPerGroupID, countPerGroupBuffer);
+            particleComputeShader.Dispatch(CountKernel, groupCount, 1, 1);
+
+            // Prefix Kernel
+            int prefixGroups = Mathf.Max(1, Mathf.CeilToInt((float)groupCount / 128f));
+
+            // count before prefix sum
+            countPerGroupBuffer.GetData(tempRead, 0, lastIndex, 1);
+            int lastBlockRawCount = tempRead[0];
+
+            particleComputeShader.SetBuffer(PrefixKernel, CountPerGroupID, countPerGroupBuffer);
+            particleComputeShader.Dispatch(PrefixKernel, prefixGroups, 1, 1);
+
+            // prefix offset after dispatch
+            countPerGroupBuffer.GetData(tempRead, 0, lastIndex, 1);
+            int lastBlockPrefixOffset = tempRead[0];
+
+            int totalZeros = lastBlockPrefixOffset + lastBlockRawCount;
+            particleComputeShader.SetInt(totalZerosID, totalZeros);
+
+            // Scatter Kernel
+            particleComputeShader.SetBuffer(ScatterKernel, InputArrID, currentInput);
+            particleComputeShader.SetBuffer(ScatterKernel, OutputArrID, currentOutput);
+            particleComputeShader.SetBuffer(ScatterKernel, CountPerGroupID, countPerGroupBuffer);
+            particleComputeShader.Dispatch(ScatterKernel, groupCount, 1, 1);
+
+            // Swap buffers
+            (currentOutput, currentInput) = (currentInput, currentOutput);
+
+            exp <<= 1;
         }
+
+    
+        if (currentInput != flatCellBuffer)
+        {
+            particleComputeShader.SetBuffer(copyKernel, "CopySource", currentInput);
+            particleComputeShader.SetBuffer(copyKernel, "CopyDestination", flatCellBuffer);
+            
+            int copyGroups = Mathf.CeilToInt((float)particleCount / 64f);
+            particleComputeShader.Dispatch(copyKernel, copyGroups, 1, 1);
+        }
+
+        // Clear and build cell starts completely on GPU (Zero CPU transfer!)
+        int clearGroups = Mathf.CeilToInt((float)totalCells / 64f);
+        particleComputeShader.Dispatch(clearCellStartsKernel, clearGroups, 1, 1);
+
+        int findGroups = Mathf.CeilToInt((float)particleCount / 64f);
+        particleComputeShader.Dispatch(findCellStartsKernel, findGroups, 1, 1);
     }
-
-    cellStartsBuffer.SetData(cellStartsArray);
-
-}
 
     void OnDestroy()
     {
