@@ -8,9 +8,11 @@
 
 #pragma kernel SimulationStep
 
-#pragma kernel Count
-#pragma kernel PrefixSum
-#pragma kernel Scatter
+#pragma kernel Count4Bits
+#pragma kernel ScanBlocks
+#pragma kernel Scatter4Bits
+#pragma kernel AddBlockSums
+
 
 #pragma kernel CopyBuffer
 #pragma kernel FindCellStarts
@@ -76,16 +78,25 @@ RWStructuredBuffer<uint> IdToCell;
 RWStructuredBuffer<uint2> InputArr;
 RWStructuredBuffer<uint2> OutputArr;
 
-RWStructuredBuffer<int> CountPerGroup;
+RWStructuredBuffer<int> SumTable;
+RWStructuredBuffer<int> BlockSumsOutput;
+RWStructuredBuffer<int> BlockSumsInput;
 
-int _exponent;
+RWStructuredBuffer<int> ScanInput;
+RWStructuredBuffer<int> ScanOutput;
+
 int _len;
-int _totalZeros;
+int _shift;
+int _totalGroups;
+int _scanLen;
 
-groupshared int shared_counts[64];
+groupshared uint2 localScatterArr[64];
+groupshared uint localDigits[64];
+
+groupshared uint localHistogram[16];
+
 groupshared int temp[128];
 
-groupshared uint2 localArr[64];
 
 
 float DensityKernelFunction(float distance)
@@ -382,107 +393,6 @@ void SimulationStep (uint3 id : SV_DispatchThreadID)
 }
 
 
-[numthreads(64,1,1)]
-void Count(uint3 id : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint3 groupId : SV_GroupID)
-{
-    uint bit = 0;
-    if (id.x < (uint)_len)
-    {
-        bit = (InputArr[id.x].x & _exponent) ? 1 : 0; 
-    }
-    shared_counts[groupThreadID.x] = (bit == 0) ? 1 : 0;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 32; stride > 0; stride /= 2)
-    {
-        if (groupThreadID.x < stride)
-        {
-            shared_counts[groupThreadID.x] += shared_counts[groupThreadID.x + stride];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    if (groupThreadID.x == 0)
-    {
-        CountPerGroup[groupId.x] = shared_counts[0]; 
-    }
-}
-[numthreads(64,1,1)]
-void PrefixSum(uint3 id : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint3 groupId : SV_GroupID)
-{
-    //load global buffer to a more local groupshared array
-    uint groupBase = groupId.x*128; 
-    uint localA = 2 * groupThreadID.x;
-    uint localB = localA + 1;
-    temp[localA] = CountPerGroup[groupBase + localA];
-    temp[localB] = CountPerGroup[groupBase + localB];
-    GroupMemoryBarrierWithGroupSync();
-    //the up sweep / reduction. saves final value in each part inside 127th index of temp
-    uint activeThreads = 64;
-    for(uint stride=1;stride<=64;stride*=2){
-        if(groupThreadID.x<activeThreads){
-            uint rightIndex = stride * (2 * groupThreadID.x + 2) - 1;
-            uint leftIndex = rightIndex-stride;
-            temp[rightIndex] += temp[leftIndex];
-        }
-
-
-        activeThreads>>=1;
-        GroupMemoryBarrierWithGroupSync();
-    }
-    //reset the last element to zero by the rules of blelloch scan
-    if (groupThreadID.x == 0) {
-        temp[127] = 0;
-    }
-    activeThreads=1;
-    GroupMemoryBarrierWithGroupSync();
-    //down sweep on temp
-    for(uint stride=64;stride>=1;stride/=2){
-        if(groupThreadID.x<activeThreads){
-            uint rightIndex = stride * (2 * groupThreadID.x + 2) - 1;
-            uint leftIndex = rightIndex-stride;
-            uint leftVal = temp[leftIndex];
-            temp[leftIndex] = temp[rightIndex];
-            temp[rightIndex] += leftVal;
-        }
-        activeThreads<<=1;
-        GroupMemoryBarrierWithGroupSync();
-    }
-
-    CountPerGroup[groupBase + localA]=temp[localA];
-    CountPerGroup[groupBase + localB]=temp[localB];
-    GroupMemoryBarrierWithGroupSync();
-
-}
-
-
-[numthreads(64,1,1)]
-void Scatter (uint3 id : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint3 groupId : SV_GroupID)
-{
-    uint globalIndex = groupId.x * 64 + groupThreadID.x;
-    if (globalIndex < (uint)_len)
-    {
-        localArr[groupThreadID.x] = InputArr[globalIndex];
-    }
-    else
-    {
-        localArr[groupThreadID.x] = 0; 
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (globalIndex >= (uint)_len) return;
-    int localOffset=0;
-    uint bit = (localArr[groupThreadID.x].x & _exponent) ? 1 : 0;
-    for(int i =0; i<groupThreadID.x;i++){
-        uint currBit = (localArr[i] & _exponent) ? 1 : 0;
-        localOffset= currBit==bit ? localOffset+1 : localOffset;
-    }
-
-    uint newIndex = (bit == 0) 
-            ? localOffset + CountPerGroup[groupId.x] 
-            : _totalZeros + localOffset + (groupId.x * 64) - CountPerGroup[groupId.x];
-    OutputArr[newIndex] = localArr[groupThreadID.x];
-}
-
-
 [numthreads(64, 1, 1)]
 void ClearCellStarts(uint3 id : SV_DispatchThreadID)
 {
@@ -524,4 +434,132 @@ void CopyBuffer(uint3 id : SV_DispatchThreadID)
     {
         CopyDestination[id.x] = CopySource[id.x];
     }
+}
+
+
+
+[numthreads(64,1,1)]
+void Count4Bits(uint3 id : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint3 groupId : SV_GroupID)
+{
+    if(groupThreadID.x<16)
+        localHistogram[groupThreadID.x] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if(id.x<_len){
+        uint digit = (InputArr[id.x].x >> _shift)& 0xF;
+        InterlockedAdd(localHistogram[digit],1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (groupThreadID.x < 16)
+    {
+        uint bucket = groupThreadID.x;
+        uint globalIndex = (bucket * _totalGroups) + groupId.x;
+        SumTable[globalIndex] = localHistogram[bucket];
+    }
+    
+}
+
+[numthreads(64,1,1)]
+void ScanBlocks(uint3 id : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint3 groupId : SV_GroupID)
+{
+    //load global buffer to a more local groupshared array
+    uint groupBase = groupId.x*128; 
+    uint localA = 2 * groupThreadID.x;
+    uint localB = localA + 1;
+
+    uint globalA = groupId.x * 128 + localA;
+    uint globalB = groupId.x * 128 + localB;
+    temp[localA] = (globalA<_scanLen) ? ScanInput[globalA] : 0;
+    temp[localB] = (globalB<_scanLen) ? ScanInput[globalB] : 0;
+
+    GroupMemoryBarrierWithGroupSync();
+    //the up sweep / reduction. saves final value in each part inside 127th index of temp
+    uint activeThreads = 64;
+    for(uint stride=1;stride<=64;stride*=2){
+        if(groupThreadID.x<activeThreads){
+            uint rightIndex = stride * (2 * groupThreadID.x + 2) - 1;
+            uint leftIndex = rightIndex-stride;
+            temp[rightIndex] += temp[leftIndex];
+        }
+
+
+        activeThreads>>=1;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    //reset the last element to zero by the rules of blelloch scan
+    if (groupThreadID.x == 0) {
+        BlockSumsOutput[groupId.x] = temp[127];
+        temp[127] = 0;
+    }
+    activeThreads=1;
+    GroupMemoryBarrierWithGroupSync();
+    //down sweep on temp
+    for(uint stride=64;stride>=1;stride/=2){
+        if(groupThreadID.x<activeThreads){
+            uint rightIndex = stride * (2 * groupThreadID.x + 2) - 1;
+            uint leftIndex = rightIndex-stride;
+            uint leftVal = temp[leftIndex];
+            temp[leftIndex] = temp[rightIndex];
+            temp[rightIndex] += leftVal;
+        }
+        activeThreads<<=1;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if(globalA<_scanLen)
+        ScanOutput[globalA]=temp[localA];
+    if(globalB<_scanLen)
+        ScanOutput[globalB]=temp[localB];
+    GroupMemoryBarrierWithGroupSync();
+
+}
+
+[numthreads(64,1,1)]
+void AddBlockSums(uint3 id : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint3 groupId : SV_GroupID)
+{
+    uint groupBase = groupId.x*128; 
+    uint localA = 2 * groupThreadID.x;
+    uint localB = localA + 1;
+
+    uint globalA = groupId.x * 128 + localA;
+    uint globalB = groupId.x * 128 + localB;
+    uint blockOffset = BlockSumsInput[groupId.x];
+    if(globalA < _scanLen)
+        ScanOutput[globalA]+=blockOffset;
+    if(globalB < _scanLen)
+        ScanOutput[globalB]+=blockOffset;
+}
+
+
+
+
+
+[numthreads(64, 1, 1)]
+void Scatter4Bits(uint3 id : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint3 groupId : SV_GroupID)
+{
+    bool valid = id.x < _particleCount;
+
+    uint2 element = valid ? InputArr[id.x] : uint2(0xFFFFFFFF, 0);
+    uint digit = valid ? ((element.x >> _shift) & 0xF) : 15;
+
+    localScatterArr[groupThreadID.x] = element;
+    localDigits[groupThreadID.x] = digit;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!valid) return;
+
+    uint localRank = 0;
+    for (uint i = 0; i < groupThreadID.x; i++)
+    {
+        if (localDigits[i] == digit)
+        {
+            localRank++;
+        }
+    }
+
+    uint tableIndex = (digit * _totalGroups) + groupId.x;
+    uint globalBucketOffset = SumTable[tableIndex];
+
+    uint finalIndex = globalBucketOffset + localRank;
+    OutputArr[finalIndex] = element;
 }
