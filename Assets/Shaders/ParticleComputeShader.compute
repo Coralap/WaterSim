@@ -89,7 +89,7 @@ int _len;
 int _shift;
 int _totalGroups;
 int _scanLen;
-
+uint _clearGroupCount;
 groupshared uint2 localScatterArr[64];
 groupshared uint localDigits[64];
 
@@ -130,18 +130,6 @@ uint getCellKey(float3 pos){
     return inPos.x + inPos.y * _gridWidth;
 }
 
-
-
-
-float dist3(float3 one,float3 two){
-        float diff_x = one.x- two.x;
-        float diff_y = one.y- two.y;
-        float diff_z = one.z- two.z;
-
-        return sqrt(diff_x*diff_x + diff_y*diff_y + diff_z * diff_z);
-
-}
-
 float random(float2 uv) {
     return frac(sin(dot(uv, float2(12.9898, 78.233))) * 43758.5453);
 }
@@ -168,7 +156,7 @@ float3 ClampMagnitude(float3 vec, float maxMag){
 void UpdateCells(uint3 id : SV_DispatchThreadID){
     if(id.x>=_particleCount)
         return;
-    uint key =getCellKey(positions[id.x]);
+    uint key = getCellKey(particles[id.x].position);
     flatCell[id.x] = uint2(key, id.x);
     IdToCell[id.x] = id.x;
 }
@@ -186,10 +174,8 @@ void ApplyGravity(uint3 id : SV_DispatchThreadID){
 }
 
 [numthreads(64,1,1)]
-
 void ApplyViscosity(uint3 id : SV_DispatchThreadID){
- if(id.x>=_particleCount)
-        return;
+    if(id.x >= _particleCount) return;
     float3 sumVel = float3(0,0,0);
     int2 centerCell = (int2)getCellPos(particles[id.x].position);
     for(int offsetX = -1; offsetX <= 1; offsetX++)
@@ -197,61 +183,66 @@ void ApplyViscosity(uint3 id : SV_DispatchThreadID){
         for(int offsetY = -1; offsetY <= 1; offsetY++)
         {
             int2 cell2D = centerCell + int2(offsetX, offsetY);
-
             if (cell2D.x < 0 || cell2D.x >= (int)_gridWidth || cell2D.y < 0 || cell2D.y >= (int)_gridHeight) 
                 continue;
 
             uint key = (uint)(cell2D.x + cell2D.y * (int)_gridWidth);        
-            uint maxCells = (uint)((_halfWidth * 2.0)/_smoothingRadius) * (uint)((_halfHeight * 2.0)/_smoothingRadius);
-            
-            if (key < 0 || key >= maxCells) continue;
+            if (key >= _totalCells) continue;
 
             uint j = cellStarts[key];
-            while (j >= 0 && j < _particleCount && flatCell[j].x == key){
+            int neighborCount = 0;
+
+            while (j < _particleCount && flatCell[j].x == key){
+                if (neighborCount > 64) break;
+                neighborCount++;
+
                 uint actualI = flatCell[j].y;
                 j++;
 
-                float dist = dist3(particles[id.x].position,particles[actualI].position);
+                float diff_x = particles[id.x].position.x - particles[actualI].position.x;
+                float diff_y = particles[id.x].position.y - particles[actualI].position.y;
+                float diff_z = particles[id.x].position.z - particles[actualI].position.z;
+
+                float distSq = diff_x*diff_x + diff_y*diff_y + diff_z*diff_z;
+                float radiusSq = _smoothingRadius * _smoothingRadius;
+
+                if (distSq > radiusSq || distSq < 0.00001f) continue;
+
+                float dist = sqrt(distSq);                
                 float q = dist/_smoothingRadius;
-                if (q>=1)
-                    continue;
+            
                 float3 rHat = normalize(particles[id.x].position-particles[actualI].position);
-
                 float inwardRadialVelocity = dot(particles[id.x].velocity - particles[actualI].velocity, rHat);
-                if(inwardRadialVelocity>0){
-                    float I = _deltaTime * _deltaTime * (1 - q) * (_viscositySigmoid * inwardRadialVelocity + _viscosityBeta * inwardRadialVelocity * inwardRadialVelocity);
-                    sumVel-=I*rHat;
-
-
+                
+                if(inwardRadialVelocity > 0){
+                    float I = _deltaTime * (1 - q) * (_viscositySigmoid * inwardRadialVelocity + _viscosityBeta * inwardRadialVelocity * inwardRadialVelocity);
+                    sumVel -= I * rHat;
                 }
-
             }
         }
     }
-    particles[id.x].velocity+=sumVel;
+    particles[id.x].velocity += sumVel;
     particles[id.x].lastPosition = particles[id.x].position;
     particles[id.x].position += _deltaTime * particles[id.x].velocity;
-
 }
 
 void ColorParticles(uint index){
     float speed = length(particles[index].velocity);
     float normalized_speed = saturate(speed / _maxSpeed); 
-    if(normalized_speed>0.5f){
-        normalized_speed = saturate(normalized_speed / 1); 
-        colors[index] = lerp(yellow, red, normalized_speed);
+    
+    if(normalized_speed > 0.5f){
+        float t = (normalized_speed - 0.5f) * 2.0f;
+        colors[index] = lerp(yellow, red, saturate(t));
     }
     else{
-        normalized_speed = saturate(normalized_speed / 0.5f); 
-        colors[index] = lerp(blue, yellow, normalized_speed);
-    
+        float t = normalized_speed * 2.0f; 
+        colors[index] = lerp(blue, yellow, saturate(t));
     }
 }
 
 [numthreads(64,1,1)]
 void CalculateDensity(uint3 id : SV_DispatchThreadID){
-    if(id.x>=_particleCount)
-        return;
+    if(id.x >= _particleCount) return;
     float densitySum = 0.0;
     float nearDensitySum = 0.0;
     int2 centerCell = (int2)getCellPos(particles[id.x].position);
@@ -260,24 +251,33 @@ void CalculateDensity(uint3 id : SV_DispatchThreadID){
         for(int offsetY = -1; offsetY <= 1; offsetY++)
         {
             int2 cell2D = centerCell + int2(offsetX, offsetY);
-
             if (cell2D.x < 0 || cell2D.x >= (int)_gridWidth || cell2D.y < 0 || cell2D.y >= (int)_gridHeight) 
                 continue;
 
             uint key = (uint)(cell2D.x + cell2D.y * (int)_gridWidth);        
-            uint maxCells = (uint)((_halfWidth * 2.0)/_smoothingRadius) * (uint)((_halfHeight * 2.0)/_smoothingRadius);
-            
-            if (key < 0 || key >= maxCells) continue;
+            if (key >= _totalCells) continue;
 
             uint j = cellStarts[key];
-            while (j >= 0 && j < _particleCount && flatCell[j].x == key){
+            int neighborCount = 0;
+
+            while (j < _particleCount && flatCell[j].x == key){
+                if (neighborCount > 64) break; // limit max neighbors
+                neighborCount++;
+
                 uint actualI = flatCell[j].y;
                 j++;
 
-                float dist = dist3(particles[id.x].position,particles[actualI].position);
-                if (dist > _smoothingRadius)
-                    continue;
-                nearDensitySum +=NearDensityKernelFunction(dist);
+                float diff_x = particles[id.x].position.x - particles[actualI].position.x;
+                float diff_y = particles[id.x].position.y - particles[actualI].position.y;
+                float diff_z = particles[id.x].position.z - particles[actualI].position.z;
+
+                float distSq = diff_x*diff_x + diff_y*diff_y + diff_z*diff_z;
+                float radiusSq = _smoothingRadius * _smoothingRadius;
+
+                if (distSq > radiusSq) continue;
+
+                float dist = sqrt(distSq);
+                nearDensitySum += NearDensityKernelFunction(dist);
                 densitySum += DensityKernelFunction(dist);
             }
         }
@@ -287,14 +287,14 @@ void CalculateDensity(uint3 id : SV_DispatchThreadID){
     particles[id.x].density = densitySum;
     particles[id.x].preasure = max(0.0f, _preasureMultiplier * (densitySum - _targetDensity));
     particles[id.x].nearPreasure = max(0.0f, _nearPreasureMultiplier * nearDensitySum);
-
-
 }
-[numthreads(64,1,1)]
 
+
+
+
+[numthreads(64,1,1)]
 void DensityRelaxationDisplacement(uint3 id : SV_DispatchThreadID){
-    if(id.x>=_particleCount)
-        return;
+    if(id.x >= _particleCount) return;
     float3 displacement = float3(0,0,0);
 
     int2 centerCell = (int2)getCellPos(particles[id.x].position);
@@ -302,47 +302,56 @@ void DensityRelaxationDisplacement(uint3 id : SV_DispatchThreadID){
     {
         for(int offsetY = -1; offsetY <= 1; offsetY++)
         {
-
             int2 cell2D = centerCell + int2(offsetX, offsetY);
-
             if (cell2D.x < 0 || cell2D.x >= (int)_gridWidth || cell2D.y < 0 || cell2D.y >= (int)_gridHeight) 
                 continue;
 
             uint key = (uint)(cell2D.x + cell2D.y * (int)_gridWidth);        
-            uint maxCells = (uint)((_halfWidth * 2.0)/_smoothingRadius) * (uint)((_halfHeight * 2.0)/_smoothingRadius);
-            
-            if (key < 0 || key >= maxCells) continue;
+            if (key >= _totalCells) continue;
 
             uint j = cellStarts[key];
-            while (j >= 0 && j < _particleCount && flatCell[j].x == key){
+            int neighborCount = 0;
+
+            while (j < _particleCount && flatCell[j].x == key){
+                if (neighborCount > 64) break; // limit max neighbors
+                neighborCount++;
+
                 uint actualI = flatCell[j].y;
-            
                 j++;
-                if(id.x == actualI)
-                    continue;
-                float dist = dist3(particles[id.x].position,particles[actualI].position);
-                if (dist > _smoothingRadius)
-                    continue;
+                if(id.x == actualI) continue;
+
+                float diff_x = particles[id.x].position.x - particles[actualI].position.x;
+                float diff_y = particles[id.x].position.y - particles[actualI].position.y;
+                float diff_z = particles[id.x].position.z - particles[actualI].position.z;
+
+                float distSq = diff_x*diff_x + diff_y*diff_y + diff_z*diff_z;
+                float radiusSq = _smoothingRadius * _smoothingRadius;
+
+                if (distSq > radiusSq) continue;
+
+                float dist = sqrt(distSq);
                 float t2 = _deltaTime * _deltaTime;
                 float3 rHat;
-                if (0.0001f>dist){
-                    dist = 0.001;
+
+                
+                if (dist < 0.0001f){
+                    dist = 0.001f;
                     float2 randDir = float2(randomRange(float2(id.x, actualI)), randomRange(float2(actualI, id.x)));
                     rHat = normalize(float3(randDir.x, randDir.y, 0));
                 }
-                else
-                    rHat = normalize(particles[id.x].position-particles[actualI].position);
+                else {
+                    rHat = normalize(particles[id.x].position - particles[actualI].position);
+                }
+
                 float sharedPreasure = (particles[id.x].preasure + particles[actualI].preasure) / 2.0f;
                 float sharedNearPreasure = (particles[id.x].nearPreasure + particles[actualI].nearPreasure) / 2.0f;
-                float dist_h = 1-(dist/_smoothingRadius);
-                float3 currDisplacement = t2*(sharedPreasure*dist_h+sharedNearPreasure*dist_h*dist_h)*rHat;
-                displacement+=currDisplacement;
+                float dist_h = 1.0f - (dist/_smoothingRadius);
+                float3 currDisplacement = t2*(sharedPreasure*dist_h + sharedNearPreasure*dist_h*dist_h)*rHat;
+                displacement += currDisplacement;
             }
         }
     }
-    particles[id.x].position +=ClampMagnitude(displacement,_particleRadius*0.5f);
-
-
+    particles[id.x].position += ClampMagnitude(displacement, _particleRadius * 0.5f);
 }
 
 
@@ -375,9 +384,10 @@ void SimulationStep (uint3 id : SV_DispatchThreadID)
         particles[id.x].position.x = sign(particles[id.x].position.x) * (_halfWidth - _particleRadius-0.01f);
         hitWallX = true;
     }
-    positions[id.x] = particles[id.x].position;
+    float zOffset = (id.x % 1024) * 0.001f;
+    positions[id.x] = float3(particles[id.x].position.x, particles[id.x].position.y, zOffset);
     particles[id.x].velocity = (particles[id.x].position-particles[id.x].lastPosition)/_deltaTime;
-
+    particles[id.x].velocity -= particles[id.x].velocity * 0.02f * _deltaTime * sign(particles[id.x].velocity);//some resistence
     if(hitWallX)
     {
             particles[id.x].velocity.x *= -_dampingForce; 
@@ -393,15 +403,15 @@ void SimulationStep (uint3 id : SV_DispatchThreadID)
 }
 
 
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void ClearCellStarts(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x < _totalCells)
+    uint stride = _clearGroupCount * 256;
+    for (uint i = id.x; i < _totalCells; i += stride)
     {
-        cellStarts[id.x] = -1;
+        cellStarts[i] = -1;
     }
 }
-
 
 
 
@@ -539,7 +549,7 @@ void Scatter4Bits(uint3 id : SV_DispatchThreadID, uint3 groupThreadID : SV_Group
     bool valid = id.x < _particleCount;
 
     uint2 element = valid ? InputArr[id.x] : uint2(0xFFFFFFFF, 0);
-    uint digit = valid ? ((element.x >> _shift) & 0xF) : 15;
+    uint digit = valid ? ((element.x >> _shift) & 0xF) : 99;
 
     localScatterArr[groupThreadID.x] = element;
     localDigits[groupThreadID.x] = digit;

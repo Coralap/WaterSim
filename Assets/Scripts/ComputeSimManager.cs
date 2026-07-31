@@ -1,6 +1,6 @@
 using System;
 using UnityEngine;
-
+using System.Collections.Generic;
 public class ComputeSimManager : MonoBehaviour
 {
     public Camera sceneCamera;
@@ -47,6 +47,9 @@ public class ComputeSimManager : MonoBehaviour
     float viscosityBeta = 0.2f; 
     [Header("Render Settings")]
     [SerializeField]
+    float visualRadiusMult=3f;
+
+    [SerializeField]
     float maxSpeed;
     [SerializeField]
 
@@ -72,45 +75,48 @@ public class ComputeSimManager : MonoBehaviour
     private Vector4[] colors;
 
     private int[] cellStartsArray;
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    public struct UInt2
+    {
+        public uint x;
+        public uint y;
 
-    private Vector2Int[] flatCellArray;
-
-    private int[] IdToCellArray;
-
-    int densityKernel;
-    int gravityKernel;
-    
-    int relaxKernel;
-
-    int simKernel;
-    int updateCellsKernel;
-    int viscosityKernel;
+        public UInt2(uint x, uint y)
+        {
+            this.x = x;
+            this.y = y;
+        }
+    }
+    private UInt2[] flatCellArray;
+    private uint[] IdToCellArray;
 
 
 
-    int totalCells;
     //sorting variables
 
     ComputeBuffer inputBuffer;
     ComputeBuffer outputBuffer;
 
-    ComputeBuffer countPerGroupBuffer;
+    ComputeBuffer[] scanScratchBuffers;
+    ComputeBuffer[] scanScannedBuffers;
 
-    int groupCount;
+    ComputeBuffer sumTableBuffer;
+    ComputeBuffer sumTableScannedBuffer;
 
-    int CountKernel;
-    int PrefixKernel;
-    int ScatterKernel;
+    // Simulation Kernels
+    private int densityKernel, gravityKernel, relaxKernel, simKernel, updateCellsKernel, viscosityKernel;
+    private int clearCellStartsKernel, findCellStartsKernel, copyKernel;
 
-    int clearCellStartsKernel;
-    int findCellStartsKernel;
-    int copyKernel;
-    int exponentID;
-    int lenID;
-    int totalZerosID;
-    int InputArrID;
-    int OutputArrID;
-    int CountPerGroupID;
+    //Sorting Kernels
+    private int count4BitKernel, scanBlocksKernel, addBlockSumsKernel, scatter4BitKernel;
+
+    // Property IDs
+    private int lenID, shiftID, totalGroupsID, scanLenID, particleCountID;
+
+
+
+    int groupCount,totalCells;
+
 
     void Start()
     {
@@ -122,19 +128,40 @@ public class ComputeSimManager : MonoBehaviour
 
         outputBuffer = new ComputeBuffer(particleCount,sizeof(int)*2);
         groupCount = Mathf.CeilToInt((float)particleCount / 64f);
-        countPerGroupBuffer = new ComputeBuffer(groupCount, sizeof(int));
 
-        CountKernel = particleComputeShader.FindKernel("Count");
-        PrefixKernel = particleComputeShader.FindKernel("PrefixSum");
-        ScatterKernel = particleComputeShader.FindKernel("Scatter");
+        count4BitKernel = particleComputeShader.FindKernel("Count4Bits");
+        scanBlocksKernel = particleComputeShader.FindKernel("ScanBlocks");
+        addBlockSumsKernel = particleComputeShader.FindKernel("AddBlockSums");
+        scatter4BitKernel = particleComputeShader.FindKernel("Scatter4Bits");
 
-        exponentID = Shader.PropertyToID("_exponent");
+        
+
         lenID = Shader.PropertyToID("_len");
-        totalZerosID = Shader.PropertyToID("_totalZeros");
-        InputArrID = Shader.PropertyToID("InputArr");
-        OutputArrID = Shader.PropertyToID("OutputArr");
-        CountPerGroupID = Shader.PropertyToID("CountPerGroup");
+        shiftID = Shader.PropertyToID("_shift");
+        totalGroupsID = Shader.PropertyToID("_totalGroups");
+        scanLenID = Shader.PropertyToID("_scanLen");
 
+
+
+        int sumTableSize = groupCount * 16;
+
+        sumTableBuffer = new ComputeBuffer(sumTableSize, sizeof(int));
+        sumTableScannedBuffer = new ComputeBuffer(sumTableSize, sizeof(int));
+
+        List<ComputeBuffer> scratchList = new List<ComputeBuffer>();
+        List<ComputeBuffer> scannedList = new List<ComputeBuffer>();
+
+        int currentSize = sumTableSize;
+        while (currentSize > 128)
+        {
+            int nextSize = Mathf.CeilToInt((float)currentSize / 128f);
+            scratchList.Add(new ComputeBuffer(nextSize, sizeof(int)));
+            scannedList.Add(new ComputeBuffer(nextSize, sizeof(int)));
+            currentSize = nextSize;
+        }
+
+        scanScratchBuffers = scratchList.ToArray();
+        scanScannedBuffers = scannedList.ToArray();
 
         colorBuffer = new ComputeBuffer(particleCount,16);
 
@@ -149,8 +176,10 @@ public class ComputeSimManager : MonoBehaviour
         cellStartsBuffer = new ComputeBuffer(totalCells,sizeof(int));
 
         cellStartsArray = new int[totalCells];
-        flatCellArray = new Vector2Int[particleCount];
-        IdToCellArray = new int[particleCount];
+
+
+        flatCellArray = new UInt2[particleCount];
+        IdToCellArray = new uint[particleCount];
 
 
         particleComputeShader.SetInt("_particleCount",particleCount);
@@ -206,15 +235,17 @@ halfHeight = aeraHeight / 2;
             };
             positions[p] = particles[p].position;
 
-            IdToCellArray[p] = 0;
-            flatCellArray[p] = new Vector2Int(0, p);
+            uint uIndex = (uint)p;
+            flatCellArray[p] = new UInt2(0u, uIndex);
+            IdToCellArray[p] = uIndex;
         }
         i = particleCount;
         //handle leftovers
         while (i < particleCount)
         {
-            IdToCellArray[i] =i;
-            flatCellArray[i] = new Vector2Int(0,i);
+            uint uI = (uint)i;
+            IdToCellArray[i] = uI;
+            flatCellArray[i] = new UInt2(0u, uI);
             particles[i] = particles[0];
             positions[i] = positions[0];
             i++;
@@ -276,8 +307,9 @@ halfHeight = aeraHeight / 2;
         particleComputeShader.SetBuffer(simKernel, "positions", positionBuffer);
 
 
+        particleComputeShader.SetBuffer(updateCellsKernel, "particles", particleBuffer);
 
-        particleComputeShader.SetBuffer(updateCellsKernel, "positions", positionBuffer);
+       // particleComputeShader.SetBuffer(updateCellsKernel, "positions", positionBuffer);
         particleComputeShader.SetBuffer(updateCellsKernel, "flatCell", flatCellBuffer);
         particleComputeShader.SetBuffer(updateCellsKernel, "IdToCell", IdToCellBuffer);
 
@@ -341,7 +373,7 @@ halfHeight = aeraHeight / 2;
         particleMaterial.SetBuffer("colorBuffer", colorBuffer);
 
         particleMaterial.SetBuffer("particleBuffer", positionBuffer);
-        particleMaterial.SetFloat("_Radius", particleRadius);
+        particleMaterial.SetFloat("_Radius", particleRadius*visualRadiusMult);
         Bounds simulationBounds = new Bounds(Vector3.zero, new Vector3(areaWidth, aeraHeight, 10f));
         Graphics.DrawMeshInstancedProcedural(particleMesh, 0, particleMaterial, simulationBounds, particleCount);
         
@@ -351,70 +383,44 @@ halfHeight = aeraHeight / 2;
     {
         ComputeBuffer currentInput = flatCellBuffer;
         ComputeBuffer currentOutput = outputBuffer;
-        
+
         particleComputeShader.SetInt(lenID, particleCount);
-        int maxVal = totalCells - 1;
+        particleComputeShader.SetInt(totalGroupsID, groupCount);
+        particleComputeShader.SetInt("_particleCount", particleCount);
+        int sumTableSize = groupCount * 16;
 
-        int exp = 1;
-
-        int lastIndex = groupCount - 1;
-        int[] tempRead = new int[1];
-
-        while (exp > 0 && (maxVal / exp) > 0)
+        for (int shift = 0; shift < 32; shift += 4)
         {
-            particleComputeShader.SetInt(exponentID, exp);
+            particleComputeShader.SetInt(shiftID, shift);
 
-            // Count Kernel
-            particleComputeShader.SetBuffer(CountKernel, InputArrID, currentInput);
-            particleComputeShader.SetBuffer(CountKernel, CountPerGroupID, countPerGroupBuffer);
-            particleComputeShader.Dispatch(CountKernel, groupCount, 1, 1);
+            // Count
+            particleComputeShader.SetBuffer(count4BitKernel, "InputArr", currentInput);
+            particleComputeShader.SetBuffer(count4BitKernel, "SumTable", sumTableBuffer);
+            particleComputeShader.Dispatch(count4BitKernel, groupCount, 1, 1);
 
-            // Prefix Kernel
-            int prefixGroups = Mathf.Max(1, Mathf.CeilToInt((float)groupCount / 128f));
+            // Scan
+            HierarchicalScan(sumTableBuffer, sumTableScannedBuffer, sumTableSize);
 
-            // count before prefix sum
-            countPerGroupBuffer.GetData(tempRead, 0, lastIndex, 1);
-            int lastBlockRawCount = tempRead[0];
-
-            particleComputeShader.SetBuffer(PrefixKernel, CountPerGroupID, countPerGroupBuffer);
-            particleComputeShader.Dispatch(PrefixKernel, prefixGroups, 1, 1);
-
-            // prefix offset after dispatch
-            countPerGroupBuffer.GetData(tempRead, 0, lastIndex, 1);
-            int lastBlockPrefixOffset = tempRead[0];
-
-            int totalZeros = lastBlockPrefixOffset + lastBlockRawCount;
-            particleComputeShader.SetInt(totalZerosID, totalZeros);
-
-            // Scatter Kernel
-            particleComputeShader.SetBuffer(ScatterKernel, InputArrID, currentInput);
-            particleComputeShader.SetBuffer(ScatterKernel, OutputArrID, currentOutput);
-            particleComputeShader.SetBuffer(ScatterKernel, CountPerGroupID, countPerGroupBuffer);
-            particleComputeShader.Dispatch(ScatterKernel, groupCount, 1, 1);
+            // Scatter
+            particleComputeShader.SetBuffer(scatter4BitKernel, "InputArr", currentInput);
+            particleComputeShader.SetBuffer(scatter4BitKernel, "OutputArr", currentOutput);
+            particleComputeShader.SetBuffer(scatter4BitKernel, "SumTable", sumTableScannedBuffer);
+            particleComputeShader.Dispatch(scatter4BitKernel, groupCount, 1, 1);
 
             // Swap buffers
             (currentOutput, currentInput) = (currentInput, currentOutput);
-
-            exp <<= 1;
         }
 
-    
-        if (currentInput != flatCellBuffer)
-        {
-            particleComputeShader.SetBuffer(copyKernel, "CopySource", currentInput);
-            particleComputeShader.SetBuffer(copyKernel, "CopyDestination", flatCellBuffer);
-            
-            int copyGroups = Mathf.CeilToInt((float)particleCount / 64f);
-            particleComputeShader.Dispatch(copyKernel, copyGroups, 1, 1);
-        }
-
-        // Clear and build cell starts completely on GPU (Zero CPU transfer!)
-        int clearGroups = Mathf.CeilToInt((float)totalCells / 64f);
+        int clearGroups = Mathf.CeilToInt((float)totalCells / 256f);
+        clearGroups = Mathf.Min(clearGroups, 65535);
+        particleComputeShader.SetInt("_clearGroupCount", clearGroups);
         particleComputeShader.Dispatch(clearCellStartsKernel, clearGroups, 1, 1);
 
         int findGroups = Mathf.CeilToInt((float)particleCount / 64f);
         particleComputeShader.Dispatch(findCellStartsKernel, findGroups, 1, 1);
     }
+
+
 
     void OnDestroy()
     {
@@ -425,15 +431,83 @@ halfHeight = aeraHeight / 2;
         IdToCellBuffer?.Dispose();
         flatCellBuffer?.Dispose();
         cellStartsBuffer?.Dispose();
-        inputBuffer?.Dispose();
-
         outputBuffer?.Dispose();
 
-        countPerGroupBuffer?.Dispose();
+        sumTableBuffer?.Dispose();
+        sumTableScannedBuffer?.Dispose();
+
+        if (scanScratchBuffers != null)
+        {
+            foreach (var b in scanScratchBuffers) b?.Dispose();
+        }
+        if (scanScannedBuffers != null)
+        {
+            foreach (var b in scanScannedBuffers) b?.Dispose();
+        }
     }
+
     private void OnValidate()
     {
         particleCount = Mathf.ClosestPowerOfTwo(particleCount);
+    }
+
+
+
+    void HierarchicalScan(ComputeBuffer inputBuffer, ComputeBuffer outputBuffer, int length)
+    {
+        int levels = scanScratchBuffers.Length;
+
+        for (int i = 0; i < levels; i++)
+        {
+            ComputeBuffer currentIn = (i == 0) ? inputBuffer : scanScratchBuffers[i - 1];
+            ComputeBuffer currentOut = (i == 0) ? outputBuffer : scanScannedBuffers[i - 1];
+            ComputeBuffer nextBlockSums = scanScratchBuffers[i];
+
+            int currentLen = (i == 0) ? length : scanScratchBuffers[i - 1].count;
+            int blocks = Mathf.CeilToInt((float)currentLen / 128f);
+
+            particleComputeShader.SetInt(scanLenID, currentLen);
+            particleComputeShader.SetBuffer(scanBlocksKernel, "ScanInput", currentIn);
+            particleComputeShader.SetBuffer(scanBlocksKernel, "ScanOutput", currentOut);
+            particleComputeShader.SetBuffer(scanBlocksKernel, "BlockSumsOutput", nextBlockSums);
+            particleComputeShader.Dispatch(scanBlocksKernel, blocks, 1, 1);
+        }
+
+        if (levels > 0)
+        {
+            ComputeBuffer apexIn = scanScratchBuffers[levels - 1];
+            ComputeBuffer apexOut = scanScannedBuffers[levels - 1];
+            int apexLen = apexIn.count;
+
+            particleComputeShader.SetInt(scanLenID, apexLen);
+            particleComputeShader.SetBuffer(scanBlocksKernel, "ScanInput", apexIn);
+            particleComputeShader.SetBuffer(scanBlocksKernel, "ScanOutput", apexOut);
+            particleComputeShader.SetBuffer(scanBlocksKernel, "BlockSumsOutput", apexOut);
+            particleComputeShader.Dispatch(scanBlocksKernel,1, 1, 1);
+        }
+        else
+        {
+            particleComputeShader.SetInt(scanLenID, length);
+            particleComputeShader.SetBuffer(scanBlocksKernel, "ScanInput", inputBuffer);
+            particleComputeShader.SetBuffer(scanBlocksKernel, "ScanOutput", outputBuffer);
+            particleComputeShader.SetBuffer(scanBlocksKernel, "BlockSumsOutput", outputBuffer);
+            particleComputeShader.Dispatch(scanBlocksKernel,1, 1, 1);
+            return;
+        }
+
+        for (int i = levels - 1; i >= 0; i--)
+        {
+            ComputeBuffer currentOut = (i == 0) ? outputBuffer : scanScannedBuffers[i - 1];
+            ComputeBuffer scannedBlockSums = scanScannedBuffers[i];
+
+            int targetLen = (i == 0) ? length : scanScratchBuffers[i - 1].count;
+            int blocks = Mathf.CeilToInt((float)targetLen / 128f);
+
+            particleComputeShader.SetInt(scanLenID, targetLen);
+            particleComputeShader.SetBuffer(addBlockSumsKernel, "ScanOutput", currentOut);
+            particleComputeShader.SetBuffer(addBlockSumsKernel, "BlockSumsInput", scannedBlockSums);
+            particleComputeShader.Dispatch(addBlockSumsKernel, blocks, 1, 1);
+        }
     }
 
 }

@@ -225,7 +225,7 @@ Camera:
   far clip plane: 1000
   field of view: 34
   orthographic: 1
-  orthographic size: 100
+  orthographic size: 500
   m_Depth: -1
   m_CullingMask:
     serializedVersion: 2
@@ -312,11 +312,12 @@ MonoBehaviour:
   preasureMultiplier: 800
   viscositySigmoid: 0.05
   viscosityBeta: 0.04
+  visualRadiusMult: 1
   maxSpeed: 25
   particleMaterial: {fileID: 2100000, guid: 559085179ed2ed941a6bcd5807aa06c8, type: 2}
   particleMesh: {fileID: 10210, guid: 0000000000000000e000000000000000, type: 0}
   particleRadius: 0.6
-  particleCount: 8192
+  particleCount: 262144
 --- !u!1 &1287449892
 GameObject:
   m_ObjectHideFlags: 0
