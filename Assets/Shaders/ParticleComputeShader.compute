@@ -211,7 +211,7 @@ void ApplyViscosity(uint3 id : SV_DispatchThreadID){
                 float dist = sqrt(distSq);                
                 float q = dist/_smoothingRadius;
             
-                float3 rHat = normalize(particles[id.x].position-particles[actualI].position);
+                float3 rHat = normalize(particles[actualI].position-particles[id.x].position);
                 float inwardRadialVelocity = dot(particles[id.x].velocity - particles[actualI].velocity, rHat);
                 
                 if(inwardRadialVelocity > 0){
