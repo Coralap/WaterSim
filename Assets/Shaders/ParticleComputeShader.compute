@@ -387,7 +387,7 @@ void SimulationStep (uint3 id : SV_DispatchThreadID)
     float zOffset = (id.x % 1024) * 0.001f;
     positions[id.x] = float3(particles[id.x].position.x, particles[id.x].position.y, zOffset);
     particles[id.x].velocity = (particles[id.x].position-particles[id.x].lastPosition)/_deltaTime;
-    particles[id.x].velocity -= particles[id.x].velocity * 0.02f * _deltaTime * sign(particles[id.x].velocity);//some resistence
+    particles[id.x].velocity -= particles[id.x].velocity * 0.02f * _deltaTime;
     if(hitWallX)
     {
             particles[id.x].velocity.x *= -_dampingForce; 
